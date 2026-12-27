@@ -13,15 +13,11 @@ use crate::task::{Checkout, DispatchSpec, Place, Priority, Reopen, Task, TaskSta
 /// How often dispatch asks `agent.list` whether the agent it started is up yet.
 const READY_POLL: Duration = Duration::from_millis(500);
 
-/// How many times dispatch tries `agent.start` on a pane herdr calls busy, and
-/// how long it waits between tries. A new pane's shell can still be starting
-/// a second after `workspace.create` returns; herdr then answers
-/// `agent_pane_busy` and the same start works a moment later (t-42, t-50 on
-/// 2026-09-25). herdr 0.9.1 has no request that says whether a pane's shell is
-/// ready, so this is a timed retry. Five tries 500ms apart add at most 2s,
-/// well inside `request_timeout`, which still bounds the whole dispatch.
-const PANE_BUSY_ATTEMPTS: u32 = 5;
-const PANE_BUSY_WAIT: Duration = Duration::from_millis(500);
+/// herdr's code while a new pane's shell is still starting: dispatch retries it.
+const PANE_BUSY: &str = "agent_pane_busy";
+/// The code herdr 0.9.4 gives then to a command line too long to type early.
+const START_INPUT_FAILED: &str = "agent_start_input_failed";
+const START_RETRY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct MachineView {
@@ -437,9 +433,10 @@ impl DispatchError {
 /// nothing but the task row ties them together, which is why `agent_name`
 /// identifies the agent afterwards.
 ///
-/// `ready_timeout` bounds the wait between `agent.start` and a prompt herdr
-/// accepts; it must stay below the caller's per-request timeout, or a slow
-/// agent surfaces as a confusing "request timed out". `agents` turns the
+/// `ready_timeout` bounds the wait from the first `agent.start` to a prompt
+/// herdr accepts. The caller's timeout covers the setup before that too, so it
+/// must leave room for both, or a slow agent surfaces as a confusing "request
+/// timed out". `agents` turns the
 /// task's tool lists into the agent's own flags (`Agents::launch_args`).
 /// `head`, when given, is where the agent reaches the head from its machine
 /// (`ipc::HEAD_ENV`).
@@ -1171,8 +1168,9 @@ async fn finish_dispatch(ask: FinishDispatch<'_>) -> Result<DispatchOutcome, Dis
     // pane; it never reports `agent_not_ready` (its errors are about the name,
     // the kind and the pane). Readiness shows up afterwards, in `agent.list` and
     // in whether `agent.prompt` is accepted.
-    start_agent(conn, name, &launch.kind, &launch.args, pane_id).await?;
-    task.spec.session_id = session;
+    let deadline = Instant::now() + ready_timeout;
+    start_agent(conn, name, launch, pane_id, deadline).await?;
+    let earlier_session = std::mem::replace(&mut task.spec.session_id, session);
 
     let screens = Screens {
         hold: agents.startup_markers(&task.spec.agent, answered),
@@ -1180,16 +1178,37 @@ async fn finish_dispatch(ask: FinishDispatch<'_>) -> Result<DispatchOutcome, Dis
         kind: launch.kind.clone(),
     };
     let inbox = Inbox::of(agents, &task.spec);
-    let (outcome, prompted) = prompt_when_ready(
-        conn,
-        task,
-        name,
-        prompt,
-        &screens,
-        inbox.as_ref(),
-        ready_timeout,
-    )
-    .await?;
+    let up =
+        prompt_when_ready(conn, task, name, prompt, &screens, inbox.as_ref(), deadline).await?;
+    let Some((outcome, prompted)) = up else {
+        let mut message = format!("agent {name} not ready after {ready_timeout:?}");
+        // Auto-close skips it, as its agent is not stopped, but needs the pane
+        // on the row to remove a worktree once it is.
+        if !task.spec.keeps_pane() && !task.spec.removes_worktree() {
+            // Closing destroys the only evidence of why it did not come up.
+            let tail = conn
+                .agent_read(pane_id, EXIT_TAIL_LINES)
+                .await
+                .unwrap_or_default();
+            tracing::warn!(agent = name, pane = pane_id, %tail, "not ready, closing its pane");
+            match conn.pane_close(pane_id).await {
+                Err(err) if err.code() != Some("pane_not_found") => {
+                    tracing::warn!(agent = name, pane = pane_id, %err, "could not close its pane");
+                }
+                _ => {
+                    task.pane_id = None;
+                    // The agent got no prompt: a new session has nothing to reopen.
+                    task.spec.session_id = earlier_session;
+                    message += "; pastor closed its pane and logged its last lines";
+                }
+            }
+        }
+        if task.pane_id.is_some() {
+            let machine = task.machine.as_deref().unwrap_or("that machine");
+            message += &format!("; a live agent {name} may remain on {machine}; close it in herdr");
+        }
+        return Err(DispatchError::Task(message));
+    };
     // The baseline a completion must move past, and whether the agent was
     // already at work when the prompt went in; see
     // `task::completed_since_prompt`.
@@ -1498,46 +1517,49 @@ async fn find_checkout(
         }))
 }
 
-/// `agent.start`, retried while herdr says the pane is busy: its shell has not
-/// finished starting yet (see `PANE_BUSY_ATTEMPTS`). Matched on the code, not
-/// the message. Every other error fails at once.
+/// `agent.start`, retried until `deadline` while the pane's shell is starting
+/// (`PANE_BUSY`, `START_INPUT_FAILED`). Matched on the code, not the message.
+/// Every other error fails at once.
 async fn start_agent(
     conn: &dyn Connector,
     name: &str,
-    agent: &str,
-    args: &[String],
+    launch: &crate::config::Launch,
     pane_id: &str,
+    deadline: Instant,
 ) -> Result<(), DispatchError> {
     let mut attempt = 1;
     loop {
-        match conn.agent_start(name, agent, pane_id, args).await {
+        let (code, message) = match conn
+            .agent_start(name, &launch.kind, pane_id, &launch.args)
+            .await
+        {
             Ok(_) => return Ok(()),
-            Err(err) if err.code() == Some("agent_pane_busy") => {
-                if attempt >= PANE_BUSY_ATTEMPTS {
-                    // Keep the code so the error still reads as herdr's; add
-                    // how long pastor tried.
-                    let message = match err {
-                        CallError::Herdr(HerdrError::Api { message, .. }) => message,
-                        other => other.to_string(),
-                    };
-                    return Err(HerdrError::Api {
-                        code: "agent_pane_busy".into(),
-                        message: format!("{message} after {attempt} attempts"),
-                    }
-                    .into());
-                }
-                tracing::debug!(
-                    agent = name,
-                    pane = pane_id,
-                    attempt,
-                    %err,
-                    "pane busy, retrying agent.start"
-                );
-                attempt += 1;
-                tokio::time::sleep(PANE_BUSY_WAIT).await;
+            Err(CallError::Herdr(HerdrError::Api { code, message }))
+                if matches!(code.as_str(), PANE_BUSY | START_INPUT_FAILED) =>
+            {
+                (code, message)
             }
             Err(err) => return Err(err.into()),
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            // Keep the code so the error still reads as herdr's; add how
+            // often pastor tried.
+            return Err(HerdrError::Api {
+                code,
+                message: format!("{message} after {attempt} attempts"),
+            }
+            .into());
         }
+        tracing::debug!(
+            agent = name,
+            pane = pane_id,
+            attempt,
+            %code,
+            "shell still starting, retrying agent.start"
+        );
+        attempt += 1;
+        tokio::time::sleep(START_RETRY.min(deadline - now)).await;
     }
 }
 
@@ -1740,7 +1762,8 @@ struct Screens {
 /// session's socket first, and typed only when that does not take it. An
 /// agent at its login screen, blocked or ready (`limit::signed_out_in`), is
 /// `DispatchError::Exited` with that screen as its tail: it is signed out,
-/// and the machine holds the task as it holds one on a usage limit.
+/// and the machine holds the task as it holds one on a usage limit. `None`
+/// when the agent is still not up at `deadline`.
 async fn prompt_when_ready(
     conn: &dyn Connector,
     task: &Task,
@@ -1748,11 +1771,10 @@ async fn prompt_when_ready(
     prompt: &str,
     screens: &Screens,
     inbox: Option<&Inbox>,
-    ready_timeout: Duration,
-) -> Result<(DispatchOutcome, Option<Prompted>), DispatchError> {
+    deadline: Instant,
+) -> Result<Option<(DispatchOutcome, Option<Prompted>)>, DispatchError> {
     let hold = &screens.hold;
     let machine = task.machine.as_deref().unwrap_or("that machine");
-    let deadline = Instant::now() + ready_timeout;
     loop {
         let agents = conn.agent_list().await?;
         let Some(agent) = agents.iter().find(|a| a.name.as_deref() == Some(name)) else {
@@ -1788,7 +1810,7 @@ async fn prompt_when_ready(
             // is still launching, so waiting here would only run out the
             // bound. The machine sends the prompt once the block clears
             // (`Task::prompt_pending`).
-            return Ok((DispatchOutcome::Blocked, None));
+            return Ok(Some((DispatchOutcome::Blocked, None)));
         }
         // herdr 0.9.1 reports readiness with two flags, the same ones its own
         // `agent start --wait` reads: `launch_pending` while the process is
@@ -1804,7 +1826,7 @@ async fn prompt_when_ready(
                 // A pane that cannot be read is prompted as before.
                 let screen = conn.agent_read(name, 100).await.unwrap_or_default();
                 if crate::config::shows_startup_question(&screen, hold) {
-                    return Ok((DispatchOutcome::Blocked, None));
+                    return Ok(Some((DispatchOutcome::Blocked, None)));
                 }
             }
             if let Some(inbox) = inbox
@@ -1815,19 +1837,22 @@ async fn prompt_when_ready(
                     agent,
                     activity: false,
                 };
-                return Ok((DispatchOutcome::Running, Some(prompted)));
+                return Ok(Some((DispatchOutcome::Running, Some(prompted))));
             }
             match conn.agent_prompt(name, prompt).await {
                 // The reply carries the agent's `state_change_seq` and status
                 // as the prompt went in.
                 Ok(agent) => {
                     let activity = agent.agent_status.is_activity();
-                    return Ok((DispatchOutcome::Running, Some(Prompted { agent, activity })));
+                    return Ok(Some((
+                        DispatchOutcome::Running,
+                        Some(Prompted { agent, activity }),
+                    )));
                 }
                 // The agent is up and waiting for a human, not for us. herdr
                 // did not send the prompt; the machine sends it after the block.
                 Err(err) if err.code() == Some("agent_blocked") => {
-                    return Ok((DispatchOutcome::Blocked, None));
+                    return Ok(Some((DispatchOutcome::Blocked, None)));
                 }
                 // Raced the flag: herdr still refuses. Keep waiting inside the bound.
                 Err(err) if err.code() == Some("agent_not_ready") => {}
@@ -1846,16 +1871,13 @@ async fn prompt_when_ready(
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(DispatchError::Task(format!(
-                "agent {name} not ready after {ready_timeout:?}; \
-                 a live agent {name} may remain on {machine}; close it in herdr"
-            )));
+            return Ok(None);
         }
         tokio::time::sleep(READY_POLL.min(deadline - now)).await;
     }
 }
 
-/// How many lines of an agent's pane `exited` keeps.
+/// How many lines of the pane of an agent that did not come up are kept.
 const EXIT_TAIL_LINES: u32 = 30;
 
 /// `DispatchError::Exited` with `message` and the end of `task`'s pane,
@@ -5175,7 +5197,7 @@ mod tests {
     }
 
     /// The agent never comes up within the bound. The task fails, the machine is
-    /// untouched, and the message says an agent may still be sitting there.
+    /// untouched, and the agent's pane goes, so it cannot come up later unseen.
     #[tokio::test]
     async fn an_agent_that_never_becomes_ready_fails_with_the_bound() {
         let fake = FakeHerdr::new();
@@ -5193,10 +5215,11 @@ mod tests {
         .unwrap_err();
         let message = err.to_string();
         assert!(message.contains("not ready after"), "{message}");
-        assert!(message.contains("may remain on pi-1"), "{message}");
+        assert!(message.contains("pastor closed its pane"), "{message}");
         assert!(!err.is_transport(), "a slow agent is not a dead machine");
         assert_eq!(t.state, TaskState::Failed);
-        assert!(t.pane_id.is_some(), "pane is kept for inspection");
+        assert_eq!(t.pane_id, None);
+        assert!(fake.agents().is_empty(), "no agent is left behind");
     }
 
     /// An agent stuck on its startup question (Claude's folder trust dialog)
@@ -5318,36 +5341,157 @@ mod tests {
         assert!(reqs.iter().any(|r| r.method == "agent.prompt"));
     }
 
-    /// A pane that stays busy past the last attempt fails the task with
-    /// herdr's own words and the attempt count, and nothing is prompted.
-    #[tokio::test]
-    async fn a_pane_busy_past_the_last_attempt_fails_the_task() {
+    /// herdr 0.9.4 refuses a command line over the terminal's limit while the
+    /// shell is still starting. The same start works once the prompt is up.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_long_command_is_retried_until_the_shell_is_up() {
         let fake = FakeHerdr::new();
-        fake.set_pane_busy_for(PANE_BUSY_ATTEMPTS + 1);
+        // More tries than the 2s pastor used to give a busy pane.
+        fake.set_input_refused_for(8);
         let mut t = task(spec());
+        let out = dispatch(&fake, &mut t, &Agents::default(), None, READY)
+            .await
+            .unwrap();
+        assert_eq!(out, DispatchOutcome::Running);
+        assert_eq!(calls(&fake, "agent.start"), 9);
+        assert_eq!(calls(&fake, "agent.prompt"), 1);
+        assert_eq!(calls(&fake, "pane.close"), 0);
+    }
+
+    /// A shell that never comes up fails the task at `ready_timeout` with
+    /// herdr's own code and words, and leaves the pane to auto-close.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_refused_past_the_bound_fails_the_task() {
+        for code in ["agent_pane_busy", "agent_start_input_failed"] {
+            let fake = FakeHerdr::new();
+            match code {
+                "agent_pane_busy" => fake.set_pane_busy_for(u32::MAX),
+                _ => fake.set_input_refused_for(u32::MAX),
+            }
+            let mut t = task(spec());
+            let started = Instant::now();
+            let err = dispatch(&fake, &mut t, &Agents::default(), None, READY)
+                .await
+                .unwrap_err();
+            assert_eq!(started.elapsed(), READY, "{code}");
+            assert_eq!(err.code(), Some(code));
+            assert!(!err.is_transport(), "a busy pane is not a dead machine");
+            let message = err.to_string();
+            assert!(message.ends_with("after 11 attempts"), "{message}");
+            assert_eq!(t.state, TaskState::Failed);
+            assert_eq!(t.error.as_deref(), Some(message.as_str()));
+            assert_eq!(calls(&fake, "agent.prompt"), 0);
+            assert_eq!(calls(&fake, "pane.close"), 0);
+            assert!(t.pane_id.is_some(), "auto-close finds the pane by the row");
+        }
+    }
+
+    /// Its pane gone, `task attach` reopens a task by its session: one a new
+    /// agent never got to use is dropped, the one a resume went back to stays.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_not_ready_leaves_only_a_session_it_resumed() {
+        let earlier = "0d5bd3a4-2f35-4e1c-9f59-7c1c3a7b8e21";
+        for session in [None, Some(earlier.to_string())] {
+            let fake = FakeHerdr::new();
+            fake.set_ready_after(READY * 2);
+            let mut t = task(DispatchSpec {
+                session_id: session.clone(),
+                ..spec()
+            });
+            let agents = Agents::default();
+            let out = match session {
+                None => dispatch(&fake, &mut t, &agents, None, READY).await,
+                Some(_) => resume(&fake, &mut t, &agents, None, READY).await,
+            };
+            assert!(out.unwrap_err().to_string().contains("not ready"));
+            assert_eq!(t.pane_id, None);
+            assert_eq!(t.spec.session_id, session);
+        }
+    }
+
+    /// The start's retries and the wait for the agent share one
+    /// `ready_timeout`.
+    #[tokio::test(start_paused = true)]
+    async fn start_retries_and_readiness_share_one_bound() {
+        let fake = FakeHerdr::new();
+        fake.set_input_refused_for(6);
+        fake.set_ready_after(READY * 2);
+        let mut t = task(spec());
+        let started = Instant::now();
         let err = dispatch(&fake, &mut t, &Agents::default(), None, READY)
             .await
             .unwrap_err();
-        assert_eq!(err.code(), Some("agent_pane_busy"));
-        assert!(!err.is_transport(), "a busy pane is not a dead machine");
-        let message = err.to_string();
-        assert!(
-            message.contains("agent target pane w1:p1 is not an available shell"),
-            "{message}"
-        );
-        assert!(
-            message.ends_with(&format!("after {PANE_BUSY_ATTEMPTS} attempts")),
-            "{message}"
-        );
-        assert_eq!(t.state, TaskState::Failed);
-        assert_eq!(t.error.as_deref(), Some(message.as_str()));
-        let reqs = fake.requests();
-        let starts = reqs.iter().filter(|r| r.method == "agent.start").count();
-        assert_eq!(starts, PANE_BUSY_ATTEMPTS as usize);
-        assert!(!reqs.iter().any(|r| r.method == "agent.prompt"));
+        assert!(err.to_string().contains("not ready after 5s"), "{err}");
+        assert_eq!(started.elapsed(), READY);
     }
 
-    /// Only `agent_pane_busy` is retried; any other start error fails at once.
+    /// Only the pane the dispatch split off goes: the workspace it joined and
+    /// the pane that was there stay.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_not_ready_leaves_a_shared_workspace_as_it_was() {
+        let fake = FakeHerdr::new();
+        let theirs = fake
+            .workspace_create(None, "mine", &Default::default())
+            .await
+            .unwrap();
+        fake.set_ready_after(READY * 2);
+        let mut t = task(DispatchSpec {
+            place: Place::Pane("mine".into()),
+            ..spec()
+        });
+        dispatch(&fake, &mut t, &Agents::default(), None, READY)
+            .await
+            .unwrap_err();
+        let left = fake
+            .pane_list(&theirs.workspace.workspace_id)
+            .await
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].pane_id, theirs.root_pane.pane_id);
+    }
+
+    /// The pane of an agent not up in time stays on the row when the task keeps
+    /// its pane, when auto-close needs it to remove the worktree, or when herdr
+    /// does not close it. The message then says the agent may still be there.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_not_ready_keeps_its_pane_when_it_must() {
+        for (why, closes) in [("keep_pane", 0), ("remove_worktree", 0), ("close fails", 1)] {
+            let fake = FakeHerdr::new();
+            fake.set_ready_after(READY * 2);
+            let mut t = task(DispatchSpec {
+                repo: (why == "remove_worktree").then(|| "/r".into()),
+                worktree: why == "remove_worktree",
+                keep_pane: Some(why == "keep_pane"),
+                remove_worktree: Some(why == "remove_worktree"),
+                ..spec()
+            });
+            let fail_close = async {
+                if why == "close fails" {
+                    fake.hang_method("pane.close");
+                    tokio::time::sleep(READY * 2).await;
+                    fake.disconnect_all();
+                }
+            };
+            let agents = Agents::default();
+            let (out, ()) = tokio::join!(dispatch(&fake, &mut t, &agents, None, READY), fail_close);
+            let err = out.unwrap_err();
+            assert!(err.to_string().contains("may remain"), "{why}: {err}");
+            // Making the workspace closes its spare pane; only the task's counts.
+            let own = t.pane_id.as_deref().expect(why);
+            let reqs = fake.requests();
+            let closed = reqs
+                .iter()
+                .filter(|r| r.method == "pane.close" && r.params["pane_id"] == own);
+            assert_eq!(closed.count(), closes, "{why}");
+        }
+    }
+
+    fn calls(fake: &FakeHerdr, method: &str) -> usize {
+        let reqs = fake.requests();
+        reqs.iter().filter(|r| r.method == method).count()
+    }
+
+    /// Any other start error fails at once.
     #[tokio::test]
     async fn other_start_errors_are_not_retried() {
         let fake = FakeHerdr::new();

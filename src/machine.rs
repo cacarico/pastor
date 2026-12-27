@@ -10130,6 +10130,30 @@ mod tests {
         assert!(reached.already_open);
     }
 
+    /// A start that ran out of time leaves no orphan holding a slot, and its
+    /// retry goes back to the worktree the failed start made.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_reopens_the_worktree_of_a_start_that_ran_out_of_time() {
+        let fake = FakeHerdr::new();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (h, _events) = connected(&fake, &store).await;
+        fake.set_ready_after(Duration::from_secs(3600));
+        let id = worktree_task(&store).id;
+        h.dispatch(id).await.unwrap_err();
+        let failed = store.get_task(id).unwrap().unwrap();
+        assert_eq!(failed.state, TaskState::Failed);
+        assert_eq!(failed.pane_id, None);
+        assert!(fake.agents().is_empty());
+
+        fake.set_ready_after(Duration::ZERO);
+        let retry = store.insert_retry(id).unwrap();
+        let t = h.dispatch(retry.id).await.unwrap();
+        assert_eq!(t.state, TaskState::Running, "{:?}", t.error);
+        assert_eq!(calls(&fake, "worktree.create").len(), 1, "created once");
+        let (new, old) = (t.spec.checkout.unwrap(), failed.spec.checkout.unwrap());
+        assert_eq!((new.branch, new.path), (old.branch, old.path));
+    }
+
     /// A task can fail before herdr made its worktree, here because another
     /// task already has the branch the job names. That checkout is not the
     /// failed task's, so its retry must not reopen it: it gets a branch and a
@@ -14176,6 +14200,22 @@ mod tests {
         assert_eq!(calls(&fake, "worktree.create").len(), 1);
         assert_eq!(calls(&fake, "worktree.open")[0]["branch"], checkout.branch);
         assert_eq!(t.spec.checkout.unwrap().branch, checkout.branch);
+    }
+
+    /// A start herdr refuses keeps the pane on the row, which is how auto-close
+    /// finds the worktree the task asked to lose.
+    #[tokio::test]
+    async fn a_refused_start_still_loses_the_worktree_it_asked_to() {
+        let fake = FakeHerdr::new();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (h, _events) = connected_closing_failed(&fake, &store).await;
+        fake.set_input_refused_for(u32::MAX);
+        let id = removing_task(&store, Place::Repo).id;
+        h.dispatch(id).await.unwrap_err();
+        let row = pane_gone(&store, id).await;
+        assert_eq!(row.state, TaskState::Failed);
+        assert_eq!(calls(&fake, "worktree.remove").len(), 1);
+        assert!(fake.worktree_list("/r").await.unwrap().is_empty());
     }
 
     /// A failed task that did not ask keeps its worktree, as before: only
