@@ -204,6 +204,9 @@ struct State {
     /// How many of the next `agent.start` calls answer `agent_pane_busy`, as
     /// herdr does while a new pane's shell is still starting.
     pane_busy_for: u32,
+    /// How many of the next `agent.start` calls answer
+    /// `agent_start_input_failed`, as herdr 0.9.4 does to a long command line.
+    input_refused_for: u32,
     /// herdr's `next_agent_state_change_seq`: one counter for the whole server,
     /// bumped on every agent state change and stamped on the agent that changed.
     seq: u64,
@@ -682,6 +685,11 @@ impl FakeHerdr {
     /// t-50 on the real fleet, 2026-09-25).
     pub fn set_pane_busy_for(&self, n: u32) {
         self.state.lock().unwrap().pane_busy_for = n;
+    }
+    /// The next `n` `agent.start` calls answer `agent_start_input_failed`, the
+    /// way herdr 0.9.4 refuses a long command to a shell still starting.
+    pub fn set_input_refused_for(&self, n: u32) {
+        self.state.lock().unwrap().input_refused_for = n;
     }
     /// The next `n` `pane.list` calls answer `workspace_not_found`, as when
     /// the workspace closes between `workspace.list` and them. With `close`
@@ -1406,6 +1414,13 @@ impl FakeHerdr {
                     return Err((
                         "agent_pane_busy".into(),
                         format!("agent target pane {pane_id} is not an available shell"),
+                    ));
+                }
+                if s.input_refused_for > 0 {
+                    s.input_refused_for -= 1;
+                    return Err((
+                        "agent_start_input_failed".into(),
+                        "wait for the shell prompt and retry".into(),
                     ));
                 }
                 let ws = pane_id.split(':').next().unwrap_or("").to_string();

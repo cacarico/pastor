@@ -429,7 +429,8 @@ Failed and stale tasks are left for `pastor task retry`, but not their
 panes: once the agent is stopped (herdr shows it idle, done or gone) and
 `close_failed_after` has passed since that check first observed it stopped
 (default `5s`; `never` keeps the panes), pastor closes the pane and frees
-the slot. That clock starts at the first check that finds the pane's agent
+the slot. (The pane of an agent that was [not ready in
+time](#starting-an-agent) goes at once.) That clock starts at the first check that finds the pane's agent
 stopped, not at the moment the task failed or timed out, and resets each
 time the same pane is found at work again, so an agent that keeps going past
 the grace is not closed the instant it finally stops. The clock is the
@@ -575,7 +576,8 @@ such as `pane_not_found`, is passed on as herdr gave it.
 | `agent_key_needs_the_head` | `machine add --agent-key` run against a head on another host: it writes this host's authorized_keys, so it runs on the head |
 | `agent_busy` | a task's work cannot be saved before it moves to another machine: its agent is working |
 | `agent_kind_missing` | the task's flock names an agent of a kind the machine has none of |
-| `agent_pane_busy` | herdr kept saying the agent's pane was busy after pastor's retries |
+| `agent_pane_busy` | herdr kept saying the agent's pane was busy until `agent_ready_timeout`, usually because its shell is slow to start |
+| `agent_start_input_failed` | herdr could not type the agent's command line until `agent_ready_timeout`, usually because the pane's shell is slow to start and the line is too long to type before its prompt is up |
 | `agent_refused` | a task or an orchestrator's script asks for a fleet change agents may not make |
 | `agent_tools_unsupported` | the task has tool lists and its agent has no setting to pass them |
 | `agy_deny_unsupported` | a profiled agy task denies a pattern agy has no rule for |
@@ -7928,8 +7930,18 @@ Each machine needs herdr protocol 22 or newer (herdr 0.9).
 herdr's `agent.start` returns before the agent is up, so pastor waits for it
 to come up before it sends the prompt (see [How a prompt reaches the
 agent](#how-a-prompt-reaches-the-agent)). herdr answers `agent.start` with
-`agent_pane_busy` while a new pane's shell is still starting, so pastor
-retries the start up to 5 times, 500ms apart, before it fails the task.
+`agent_pane_busy` while a new pane's shell is still starting, or, from herdr
+0.9.4, `agent_start_input_failed` when the command line is too long to type
+before the prompt is up (1024 bytes on macOS), so pastor retries the start
+every 500ms. An older herdr types the long line anyway and the terminal cuts
+it, so the agent never starts: use 0.9.4 or newer on macOS.
+`agent_ready_timeout` bounds the retries and the wait together. A task whose
+start herdr still refuses then fails, and its pane goes after
+`close_failed_after`, as any failed task's does. One whose agent started but
+is not ready by then fails too, and pastor closes its pane at once, also with
+`close_failed_after = "never"`, and logs the pane's last lines: that agent
+could come up later with no task. A task with `keep_pane` or
+`remove_worktree` keeps the pane, and its error says the agent may remain.
 `--agent-arg` reaches the agent through `agent.start`.
 
 pastor sets an agent definition's env when it creates the task's pane:

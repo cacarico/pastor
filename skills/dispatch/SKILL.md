@@ -86,7 +86,8 @@ argument.
      hand before it finished) is a failure — report it and let the user
      decide.
    - **Failed with a known cause** (`agent_kind_missing`, `agent_pane_busy`,
-     a repo path that does not exist on the machine): fix the cause, then
+     `agent_start_input_failed`, a repo path that does not exist on the
+     machine): fix the cause, then
      `pastor task retry t-<id> --json`. The retry is a new task with a new
      `id`; the failed row stays as it is. Record the new id and machine with
      a `Task <n>: ran as t-<new id> on <machine>` ledger line, as step 2's
