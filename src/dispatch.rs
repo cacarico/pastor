@@ -1170,7 +1170,7 @@ async fn finish_dispatch(ask: FinishDispatch<'_>) -> Result<DispatchOutcome, Dis
     // in whether `agent.prompt` is accepted.
     let deadline = Instant::now() + ready_timeout;
     start_agent(conn, name, launch, pane_id, deadline).await?;
-    task.spec.session_id = session;
+    let earlier_session = std::mem::replace(&mut task.spec.session_id, session);
 
     let screens = Screens {
         hold: agents.startup_markers(&task.spec.agent, answered),
@@ -1195,7 +1195,12 @@ async fn finish_dispatch(ask: FinishDispatch<'_>) -> Result<DispatchOutcome, Dis
                 Err(err) if err.code() != Some("pane_not_found") => {
                     tracing::warn!(agent = name, pane = pane_id, %err, "could not close its pane");
                 }
-                _ => task.pane_id = None,
+                _ => {
+                    task.pane_id = None;
+                    // The agent got no prompt: a new session has nothing to reopen.
+                    task.spec.session_id = earlier_session;
+                    message += "; pastor closed its pane and logged its last lines";
+                }
             }
         }
         if task.pane_id.is_some() {
@@ -5210,7 +5215,7 @@ mod tests {
         .unwrap_err();
         let message = err.to_string();
         assert!(message.contains("not ready after"), "{message}");
-        assert!(!message.contains("may remain"), "{message}");
+        assert!(message.contains("pastor closed its pane"), "{message}");
         assert!(!err.is_transport(), "a slow agent is not a dead machine");
         assert_eq!(t.state, TaskState::Failed);
         assert_eq!(t.pane_id, None);
@@ -5378,6 +5383,29 @@ mod tests {
             assert_eq!(calls(&fake, "agent.prompt"), 0);
             assert_eq!(calls(&fake, "pane.close"), 0);
             assert!(t.pane_id.is_some(), "auto-close finds the pane by the row");
+        }
+    }
+
+    /// Its pane gone, `task attach` reopens a task by its session: one a new
+    /// agent never got to use is dropped, the one a resume went back to stays.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_not_ready_leaves_only_a_session_it_resumed() {
+        let earlier = "0d5bd3a4-2f35-4e1c-9f59-7c1c3a7b8e21";
+        for session in [None, Some(earlier.to_string())] {
+            let fake = FakeHerdr::new();
+            fake.set_ready_after(READY * 2);
+            let mut t = task(DispatchSpec {
+                session_id: session.clone(),
+                ..spec()
+            });
+            let agents = Agents::default();
+            let out = match session {
+                None => dispatch(&fake, &mut t, &agents, None, READY).await,
+                Some(_) => resume(&fake, &mut t, &agents, None, READY).await,
+            };
+            assert!(out.unwrap_err().to_string().contains("not ready"));
+            assert_eq!(t.pane_id, None);
+            assert_eq!(t.spec.session_id, session);
         }
     }
 
